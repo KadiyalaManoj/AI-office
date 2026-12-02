@@ -12,7 +12,8 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 PROVIDERS = ("anthropic", "ollama", "openai")
@@ -60,15 +61,32 @@ class AnthropicProvider:
         try:
             msg = self.client.messages.create(model=model, max_tokens=max_tokens, messages=as_messages(prompt))
         except Exception as e:
-            if "Could not resolve authentication" in str(e):
-                raise ProviderError("No Anthropic API key. Set ANTHROPIC_API_KEY (from console.anthropic.com), "
-                                    "or run without Claude using --provider ollama.") from e
-            status = getattr(e, "status_code", None)
-            transient = (status in (408, 409, 429) or (isinstance(status, int) and status >= 500)
-                         or type(e).__name__ in ("APIConnectionError", "APITimeoutError", "RateLimitError"))
-            raise ProviderError(str(e), transient=transient) from e
+            raise self._error(e) from e
         text = "".join(b.text for b in msg.content if b.type == "text").strip()
         return text, getattr(msg, "stop_reason", None) == "max_tokens"
+
+    def stream(self, model: str, prompt, max_tokens: int, on_text: Callable[[str], None]) -> tuple[str, bool]:
+        parts: list[str] = []
+        try:
+            with self.client.messages.stream(model=model, max_tokens=max_tokens,
+                                             messages=as_messages(prompt)) as stream:
+                for piece in stream.text_stream:
+                    parts.append(piece)
+                    on_text("".join(parts))
+                final = stream.get_final_message()
+        except Exception as e:
+            raise self._error(e) from e
+        return "".join(parts).strip(), getattr(final, "stop_reason", None) == "max_tokens"
+
+    @staticmethod
+    def _error(e: Exception) -> ProviderError:
+        if "Could not resolve authentication" in str(e):
+            return ProviderError("No Anthropic API key. Set ANTHROPIC_API_KEY (from console.anthropic.com), "
+                                 "or run without Claude using --provider ollama.")
+        status = getattr(e, "status_code", None)
+        transient = (status in (408, 409, 429) or (isinstance(status, int) and status >= 500)
+                     or type(e).__name__ in ("APIConnectionError", "APITimeoutError", "RateLimitError"))
+        return ProviderError(str(e), transient=transient)
 
 
 def _http_url(url: str) -> str:
@@ -79,12 +97,11 @@ def _http_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def _post_json(url: str, body: dict, headers: dict, timeout: int, opener: Callable, what: str) -> dict:
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",  # noqa: S310 (scheme checked)
-                                 headers={"Content-Type": "application/json", **headers})
+@contextmanager
+def _http_errors(url: str, timeout: int, what: str):
+    """Turn urllib failures into ProviderError with a message that says what to do."""
     try:
-        with opener(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        yield
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:300] if hasattr(e, "read") else ""
         raise ProviderError(f"{what} returned HTTP {e.code}. {detail}".strip(),
@@ -100,6 +117,31 @@ def _post_json(url: str, body: dict, headers: dict, timeout: int, opener: Callab
         raise ProviderError(f"{what} dropped the connection: {e}", transient=True) from e
     except ValueError as e:
         raise ProviderError(f"{what} sent a reply that is not JSON.") from e
+
+
+def _request(url: str, body: dict, headers: dict) -> urllib.request.Request:
+    return urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",  # noqa: S310 (scheme checked)
+                                  headers={"Content-Type": "application/json", **headers})
+
+
+def _post_json(url: str, body: dict, headers: dict, timeout: int, opener: Callable, what: str) -> dict:
+    with _http_errors(url, timeout, what), opener(_request(url, body, headers), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _post_stream(url: str, body: dict, headers: dict, timeout: int, opener: Callable,
+                 what: str) -> Iterator[str]:
+    """Yield the response one non-empty line at a time as it arrives."""
+    with _http_errors(url, timeout, what), opener(_request(url, body, headers), timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                yield line
+
+
+def display_text(text: str) -> str:
+    """Partial output for a live view: complete <think> blocks and an unfinished one are both hidden."""
+    return re.sub(r"<think>.*$", "", clean_text(text), flags=re.S).lstrip()
 
 
 class OllamaProvider:
@@ -126,6 +168,34 @@ class OllamaProvider:
         text = clean_text((data.get("message") or {}).get("content", ""))
         return text, data.get("done_reason") == "length"
 
+    def stream(self, model: str, prompt, max_tokens: int, on_text: Callable[[str], None]) -> tuple[str, bool]:
+        """Like complete(), but calls on_text with everything written so far as each piece arrives."""
+        body = {"model": model, "messages": as_messages(prompt), "stream": True,
+                "options": {"num_ctx": self.num_ctx, "num_predict": max_tokens}}
+        parts: list[str] = []
+        reason = None
+        try:
+            for line in _post_stream(f"{self.base_url}/api/chat", body, {}, self.timeout, self.opener, "Ollama"):
+                try:
+                    data = json.loads(line)
+                except ValueError as e:
+                    raise ProviderError("Ollama sent a reply that is not JSON.") from e
+                if data.get("error"):
+                    raise ProviderError(f"Ollama: {data['error']}")
+                piece = (data.get("message") or {}).get("content", "")
+                if piece:
+                    parts.append(piece)
+                    on_text(display_text("".join(parts)))
+                if data.get("done"):
+                    reason = data.get("done_reason")
+        except ProviderError as e:
+            if "HTTP 404" in str(e):
+                raise ProviderError(f"Ollama has no model '{model}'. Run: ollama pull {model}") from e
+            if "Could not reach" in str(e):
+                raise ProviderError(f"Ollama isn't running at {self.base_url}. Start it with: ollama serve") from e
+            raise
+        return clean_text("".join(parts)), reason == "length"
+
 
 class OpenAICompatProvider:
     """OpenAI, LM Studio, vLLM and anything else that speaks /chat/completions."""
@@ -145,6 +215,29 @@ class OpenAICompatProvider:
         text = clean_text((choice.get("message") or {}).get("content") or "")
         return text, choice.get("finish_reason") == "length"
 
+    def stream(self, model: str, prompt, max_tokens: int, on_text: Callable[[str], None]) -> tuple[str, bool]:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        body = {"model": model, "messages": as_messages(prompt), "max_tokens": max_tokens, "stream": True}
+        parts: list[str] = []
+        reason = None
+        for line in _post_stream(f"{self.base_url}/chat/completions", body, headers, self.timeout, self.opener,
+                                 "the model API"):
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                choice = (json.loads(payload).get("choices") or [{}])[0]
+            except ValueError as e:
+                raise ProviderError("The model API sent a reply that is not JSON.") from e
+            piece = (choice.get("delta") or {}).get("content") or ""
+            if piece:
+                parts.append(piece)
+                on_text(display_text("".join(parts)))
+            reason = choice.get("finish_reason") or reason
+        return clean_text("".join(parts)), reason == "length"
+
 
 class RetryingProvider:
     """Retries rate limits, dropped connections and 5xx answers with a growing pause. Other errors pass through."""
@@ -159,6 +252,29 @@ class RetryingProvider:
                 return self.inner.complete(model, prompt, max_tokens)
             except ProviderError as e:
                 if not e.transient or attempt == self.retries:
+                    raise
+                self.sleep(self.delay * 2 ** attempt)
+        raise AssertionError("unreachable")
+
+
+    def stream(self, model: str, prompt, max_tokens: int, on_text: Callable[[str], None]) -> tuple[str, bool]:
+        """Stream when the provider can, else answer in one piece. Retries only if nothing was shown yet."""
+        if not hasattr(self.inner, "stream"):
+            text, cut = self.complete(model, prompt, max_tokens)
+            on_text(text)
+            return text, cut
+        for attempt in range(self.retries + 1):
+            shown = False
+
+            def relay(t: str) -> None:
+                nonlocal shown
+                shown = True
+                on_text(t)
+
+            try:
+                return self.inner.stream(model, prompt, max_tokens, relay)
+            except ProviderError as e:
+                if not e.transient or shown or attempt == self.retries:
                     raise
                 self.sleep(self.delay * 2 ** attempt)
         raise AssertionError("unreachable")

@@ -49,6 +49,9 @@ AGENTS: dict[str, Agent] = {a.id: a for a in [
           "Reviews code and infrastructure for correctness, security, tests and cost.",
           "Review the most recent code or Terraform above. List findings as lines in the form "
           "[CRITICAL|MAJOR|MINOR] area: issue. Fix: how. Cover security, correctness, tests and cost. "
+          "Every CRITICAL or MAJOR finding must end with Evidence: \"an exact quote copied from the code or "
+          "the automated checks\", or Evidence: ABSENT \"name\" when something is missing and that name appears "
+          "nowhere. Findings without real evidence are discarded. "
           "End with exactly one final line: VERDICT: APPROVE or VERDICT: CHANGES REQUESTED. Request "
           "changes only for CRITICAL or MAJOR findings."),
     Agent("probe", "Probe", "QA engineer",
@@ -79,6 +82,29 @@ AGENTS: dict[str, Agent] = {a.id: a for a in [
           "Writes release notes and launch posts for what shipped.",
           "Write customer-facing release notes (3-5 bullets), a short launch post of about 120 words, and "
           "two lines of talking points for sales. No claims beyond what the team built."),
+    Agent("shield", "Shield", "Security reviewer",
+          "Reviews code and infrastructure for security only: secrets, injection, access control, risky dependencies.",
+          "Review the most recent code or Terraform above for security only: hardcoded secrets, injection, "
+          "unsafe deserialization, missing authentication or authorization, unsafe file or network access, "
+          "risky dependencies and over-broad cloud permissions. List findings as lines in the form "
+          "[CRITICAL|MAJOR|MINOR] area: issue. Fix: how. Every CRITICAL or MAJOR finding must end with "
+          "Evidence: \"an exact quote copied from the code\", or Evidence: ABSENT \"name\" when a control is "
+          "missing and that name appears nowhere. End with exactly one final line: SECURITY: PASS or "
+          "SECURITY: BLOCKED - <reason>. Block only for CRITICAL or MAJOR findings."),
+    Agent("scribe", "Scribe", "Documentation writer",
+          "Writes the changelog entry and documentation updates for what the team built.",
+          "Write the documentation for this change: a changelog entry (Added/Changed/Fixed bullets), the "
+          "README or docs section that needs updating, and any new configuration or commands with an example. "
+          "Describe only what the team actually built. Under 250 words."),
+    Agent("vault", "Vault", "Data and migrations engineer",
+          "Writes database schema migrations with a rollback and notes on locking and backfills.",
+          "Write the database migration for this task. Give each file in a fenced code block preceded by a "
+          "line `File: <relative/path.sql>`: a forward migration and a rollback in files named "
+          "migrations/NNN_name.up.sql and migrations/NNN_name.down.sql, under 100 lines in total. Then list "
+          "the risks: table locks, backfills on large tables, indexes, and what happens to existing data. "
+          "Give each file's complete contents. If Lens requested changes or automated checks failed above, "
+          "fix every finding.",
+          writes_code=True),
 ]}
 
 ECHO_JOBS = {
@@ -106,7 +132,7 @@ def echo_job(kind: str, team: list[str], position: int) -> str:
     return ECHO_JOBS["fixed"] if kind == "bug" else ECHO_JOBS["shipped"]
 
 
-CODERS = {"byte", "pixel", "terra"}
+CODERS = {"byte", "pixel", "terra", "vault"}
 
 DEFAULT_PIPELINES = {
     "feature": ["nova", "forge", "byte", "lens", "probe", "relay", "pulse", "quill"],

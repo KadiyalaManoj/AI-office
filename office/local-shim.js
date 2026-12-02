@@ -25,8 +25,49 @@
     shownBanner = false;
   }
 
+  function fail(e) {
+    const code = e.code === "rate_limited" || e.code === "invalid_json" ? e.code : "provider_error";
+    if (code === "provider_error" || code === "rate_limited") banner(e.message || "The model failed.");
+    return { code, message: e.message };
+  }
+
+  // The server answers with one JSON object per line: {"text": written so far}, then {"final": ...} or {"error": ...}.
+  async function readStream(res, onText) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "", final = null, error = null;
+    const handle = (line) => {
+      if (!line.trim()) return;
+      const ev = JSON.parse(line);
+      if (ev.text !== undefined) onText({ text: ev.text });
+      else if (ev.final) final = ev.final;
+      else if (ev.error) error = ev.error;
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) { handle(buf.slice(0, i)); buf = buf.slice(i + 1); }
+      }
+      handle(buf);
+    } catch (e) {
+      if (e && e.name === "AbortError") throw { code: "cancelled" };
+      banner("The connection to the local office server dropped.");
+      throw { code: "unavailable" };
+    }
+    if (error) throw fail(error);
+    if (!final) { banner("The model stopped before it finished."); throw { code: "provider_error" }; }
+    clearBanner();
+    onText({ text: final.text || "" });       // the finished text can differ from the draft (fixes, evidence checks)
+    return final;
+  }
+
   async function post(prompt, opts, wantJson) {
-    const body = { tier: (opts && opts.modelTier) || "default", json: !!wantJson };
+    const onText = opts && typeof opts.onText === "function" ? opts.onText : null;
+    const stream = !!onText && !wantJson;
+    const body = { tier: (opts && opts.modelTier) || "default", json: !!wantJson, stream };
     if (typeof prompt === "string") body.prompt = prompt;
     else body.messages = prompt;
     let res;
@@ -42,15 +83,12 @@
       banner("The local office server isn't reachable. Is `python -m agents.server` still running?");
       throw { code: "unavailable" };
     }
+    const type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
+    if (stream && res.ok && /ndjson/.test(type) && res.body && res.body.getReader) return readStream(res, onText);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const e = data.error || {};
-      const code = e.code === "rate_limited" || e.code === "invalid_json" ? e.code : "provider_error";
-      if (code === "provider_error" || code === "rate_limited") banner(e.message || "The model failed.");
-      throw { code, message: e.message };
-    }
+    if (!res.ok) throw fail(data.error || {});
     clearBanner();
-    if (opts && typeof opts.onText === "function") opts.onText({ text: data.text || "" });
+    if (onText) onText({ text: data.text || "" });
     return data;
   }
 

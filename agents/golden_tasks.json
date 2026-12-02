@@ -1,0 +1,27 @@
+[
+  {
+    "id": "add-function",
+    "task": "Add a Python function add(a, b) that returns the sum of two numbers, with a pytest test",
+    "expect": {"contains": ["def add"], "files": ["*.py"], "checks": "PASSED"}
+  },
+  {
+    "id": "slugify",
+    "task": "Write a Python function slugify(text) that lowercases text, replaces each run of non-alphanumeric characters with a single hyphen and strips leading and trailing hyphens, with pytest tests",
+    "expect": {"contains": ["def slugify"], "files": ["*.py"], "checks": "PASSED"}
+  },
+  {
+    "id": "fizzbuzz",
+    "task": "Write a Python function fizzbuzz(n) that returns the list of strings for 1..n, using Fizz for multiples of 3, Buzz for multiples of 5 and FizzBuzz for both, with pytest tests",
+    "expect": {"contains": ["def fizzbuzz", "FizzBuzz"], "files": ["*.py"], "checks": "PASSED"}
+  },
+  {
+    "id": "s3-bucket",
+    "task": "Write Terraform for an AWS S3 bucket with versioning enabled, public access blocked and a tags variable",
+    "expect": {"contains": ["aws_s3_bucket", "versioning"], "files": ["*.tf"]}
+  },
+  {
+    "id": "launch-post",
+    "task": "Write the launch announcement for version 2.0 of our reporting feature, which adds scheduled CSV exports",
+    "expect": {"no_code": true}
+  }
+]

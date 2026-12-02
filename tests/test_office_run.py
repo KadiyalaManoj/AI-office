@@ -45,7 +45,7 @@ def order(client):
 
 def test_full_run_with_revision_and_approval(monkeypatch, tmp_path):
     replies = {"Atlas": [PLAN], "Byte": [CODE],
-               "Lens": ["[MAJOR] x: y. Fix: z\nVERDICT: CHANGES REQUESTED", "VERDICT: APPROVE"],
+               "Lens": ["[MAJOR] x: y. Fix: z. Evidence: \"v100 = 100\"\nVERDICT: CHANGES REQUESTED", "VERDICT: APPROVE"],
                "Probe": ["plan\nQA: READY"]}
     rc, client, run_dir = run(monkeypatch, tmp_path, replies)
     assert rc == 0

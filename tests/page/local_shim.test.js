@@ -12,8 +12,8 @@ const tick = () => new Promise((r) => setTimeout(r, 5));
 function load(fetchImpl, saved) {
   const banner = { hidden: true, textContent: "" };
   const ls = { data: saved ? { "ai-office-local-db": saved } : {}, getItem(k) { return this.data[k] ?? null; }, setItem(k, v) { this.data[k] = v; } };
-  const sandbox = { window: {}, localStorage: ls, document: { getElementById: (id) => (id === "banner" ? banner : null) },
-    fetch: fetchImpl, setTimeout, JSON, Object, Promise, Map };
+  const sandbox = { TextEncoder, window: {}, localStorage: ls, document: { getElementById: (id) => (id === "banner" ? banner : null) },
+    fetch: fetchImpl, setTimeout, JSON, Object, Promise, Map, TextDecoder };
   vm.createContext(sandbox);
   vm.runInContext(code, sandbox);
   return { claude: sandbox.window.claude, banner, ls };
@@ -139,6 +139,37 @@ const reply = (status, body) => async () => ({ ok: status < 300, status, json: a
   ({ claude } = load(reply(200, {}), ls.data["ai-office-local-db"]));
   const again = await (await claude.use("db")).doc("settings/company").get();
   ok(again.exists && again.data().rate === 85, "data survives a reload");
+
+  // streaming: one JSON object per line, drafts first, then the final text
+  const enc = new TextEncoder();
+  const ndjson = (chunks) => ({ ok: true, status: 200, headers: { get: () => "application/x-ndjson" },
+    body: { getReader() { let i = 0; return { read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }) }; } } });
+  const lines = [{ text: "Hel" }, { text: "Hello wör" }, { final: { text: "Hello wörld", truncated: false } }].map((o) => JSON.stringify(o) + "\n").join("");
+  const bytes = enc.encode(lines);
+  const cut = lines.indexOf("ö") + 1;                        // split in the middle of a two-byte character
+  let streamReq = null;
+  ({ claude, banner } = load(async (url, init) => { streamReq = JSON.parse(init.body); return ndjson([bytes.slice(0, 20), bytes.slice(20, cut), bytes.slice(cut)]); }));
+  const shown = [];
+  const st = await (await claude.use("sample"))("write", { onText: (t) => shown.push(t.text) });
+  ok(streamReq.stream === true, "streaming is requested when the page wants live text");
+  ok(shown.join("|") === "Hel|Hello wör|Hello wörld", "drafts then the final text reach the page: " + JSON.stringify(shown));
+  ok(st.text === "Hello wörld" && st.truncated === false, "the final text is what the page gets");
+  ({ claude } = load(async (url, init) => { streamReq = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ text: "x" }) }; }));
+  await (await claude.use("sample"))("no callback", {});
+  ok(streamReq.stream === false, "no streaming without a live view");
+  await (await claude.use("sample")).json("plan", { onText: () => {} });
+  ok(streamReq.stream === false && streamReq.json === true, "json answers are never streamed");
+
+  const errLines = [{ text: "par" }, { error: { code: "provider_error", message: "Ollama isn't running" } }].map((o) => JSON.stringify(o) + "\n").join("");
+  ({ claude, banner } = load(async () => ndjson([enc.encode(errLines)])));
+  let se = null; try { await (await claude.use("sample"))("w", { onText: () => {} }); } catch (e) { se = e; }
+  ok(se && se.code === "provider_error" && banner.textContent.includes("Ollama"), "an error line becomes the page's error");
+  ({ claude } = load(async () => ndjson([enc.encode(JSON.stringify({ text: "half" }) + "\n")])));
+  let cut1 = null; try { await (await claude.use("sample"))("w", { onText: () => {} }); } catch (e) { cut1 = e; }
+  ok(cut1 && cut1.code === "provider_error", "a stream that ends without a final text is an error");
+  ({ claude } = load(async () => ({ ok: true, status: 200, headers: { get: () => "application/x-ndjson" }, body: { getReader: () => ({ read: async () => { const e = new Error("a"); e.name = "AbortError"; throw e; } }) } })));
+  let ab = null; try { await (await claude.use("sample"))("w", { onText: () => {} }); } catch (e) { ab = e; }
+  ok(ab && ab.code === "cancelled", "stopping mid-stream is a cancel");
 
   console.log(fails ? fails + " failed" : "all shim checks passed");
   process.exit(fails ? 1 : 0);
