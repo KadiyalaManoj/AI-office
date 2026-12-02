@@ -138,8 +138,9 @@ def test_requests_for_other_hostnames_or_origins_are_refused(serve):
 
 def test_config_endpoint(serve):
     status, data = call(serve(FakeProvider()), "GET", "/api/config")
-    assert status == 200 and json.loads(data) == {"provider": "fake", "model": "big-model",
-                                                  "planner_model": "small-model"}
+    cfg = json.loads(data)
+    assert status == 200 and (cfg["provider"], cfg["model"], cfg["planner_model"]) == ("fake", "big-model", "small-model")
+    assert cfg["checks"]["enabled"] is False and cfg["memory"] is False and cfg["agent_models"] == {}
 
 
 def test_malformed_requests_get_an_error_reply_not_a_dropped_connection(serve):

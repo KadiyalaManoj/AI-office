@@ -1,0 +1,10 @@
+{
+  "lessons": [
+    {
+      "text": "A first draft failed automated checks: pytest: failed (exit 2): ModuleNotFoundError: No module named 'sales_data_api'",
+      "source": "checks",
+      "count": 1,
+      "last": 1796233956.7010849
+    }
+  ]
+}
